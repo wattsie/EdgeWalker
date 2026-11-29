@@ -23,6 +23,7 @@ from html_report import write_html
 from rates import display_rate, normalize_rates, rate_argument
 from records import Records, report, timestamp
 from replay import Direction, integer, replay
+from setup_diagnostics import ATTEMPT_ID, NATIVE_SETUP_CAUSES, NATIVE_SETUP_STAGES
 from telemetry import InterfaceMonitor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,18 +47,89 @@ class Deadline(Exception):
     pass
 
 
-class PeerOffline(ConnectionError):
-    """The initial control socket could not reach its peer."""
+class SetupFailure(ConnectionError):
+    def __init__(self, stage, cause, retryable, os_error=None):
+        super().__init__(f"setup failed at {stage}: {cause}")
+        self.stage = stage
+        self.cause = cause
+        self.retryable = retryable
+        self.os_error = os_error
 
 
-class DataSetupTimeout(ConnectionError):
-    """An authenticated session timed out during UDP reachability setup."""
+class SetupAttempt:
+    """Correlate one native startup with its terminal outcome, before a session exists."""
+
+    def __init__(self, number):
+        self.number = number
+        self.client_id = uuid.uuid4().hex
+        self.attempt_id = self.client_id
+        self.started = time.monotonic()
+        self.native_elapsed_ms = None
+
+    def ready(self, proc, deadline, end):
+        admitted_ms = None
+        while True:
+            try:
+                msg = proc.read(deadline)
+            except Deadline:
+                run_expired = deadline >= end
+                raise SetupFailure("startup", "run_deadline" if run_expired else "setup_timeout",
+                                   not run_expired) from None
+            except (ValueError, TypeError):
+                raise SetupFailure("startup", "invalid_diagnostic", False) from None
+            except OSError:
+                raise SetupFailure("startup", "engine_exit", False) from None
+            kind = msg.get("status")
+            if kind in ("peer_offline", "data_setup_timeout"):
+                raise SetupFailure("startup", "legacy_" + kind, True)
+            if kind not in ("admitted", "ready", "setup_failure"):
+                raise SetupFailure("startup", "invalid_diagnostic", False)
+            if kind == "ready" and "attempt_id" not in msg and "elapsed_ms" not in msg and admitted_ms is None:
+                return msg  # Older local engines provide only readiness.
+            aid, ms = msg.get("attempt_id"), msg.get("elapsed_ms")
+            if (not isinstance(aid, str) or not ATTEMPT_ID.fullmatch(aid)
+                    or type(ms) is not int or not 0 <= ms < 2**63
+                    or (admitted_ms is not None and
+                        (kind == "admitted" or aid != self.attempt_id or ms < admitted_ms))):
+                raise SetupFailure("startup", "invalid_diagnostic", False)
+            if kind == "admitted":
+                self.attempt_id = aid
+                admitted_ms = ms
+                continue
+            if kind == "setup_failure":
+                stage, cause, retryable = msg.get("stage"), msg.get("cause"), msg.get("retryable")
+                os_error = msg.get("os_error")
+                if (("os_error" in msg and (type(os_error) is not int or not -(2**31) <= os_error < 2**31))
+                        or not isinstance(stage, str) or stage not in NATIVE_SETUP_STAGES
+                        or not isinstance(cause, str) or cause not in NATIVE_SETUP_CAUSES
+                        or type(retryable) is not bool):
+                    raise SetupFailure("startup", "invalid_diagnostic", False)
+                self.attempt_id = aid
+                self.native_elapsed_ms = ms
+                raise SetupFailure(stage, cause, retryable, os_error)
+            self.attempt_id = aid
+            self.native_elapsed_ms = ms
+            return msg
+
+    def record(self, rec, at_ms, session=None, failure=None):
+        ms = self.native_elapsed_ms
+        if ms is None:
+            ms = round(1000 * (time.monotonic() - self.started))
+        row = dict(attempt=self.number, attempt_id=self.attempt_id, client_attempt_id=self.client_id,
+                   status="setup_failure" if failure else "ready", session=session, at_ms=at_ms,
+                   elapsed_ms=ms, stage=failure.stage if failure else "ready",
+                   cause=failure.cause if failure else "ready",
+                   retryable=failure.retryable if failure else False)
+        if failure and failure.os_error is not None:
+            row["os_error"] = failure.os_error
+        rec.append("setup-attempts.jsonl", json.dumps(row, separators=(",", ":")) + "\n")
 
 
 class Native:
-    def __init__(self, command):
+    def __init__(self, command, attempt_id):
         self.process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=dict(os.environ, EDGEWALKER_ATTEMPT_ID=attempt_id),
         )
         self.buffer = b""
 
@@ -77,10 +149,8 @@ class Native:
                 raise ValueError("native response too large")
         line, self.buffer = self.buffer.split(b"\n", 1)
         message = json.loads(line)
-        if message.get("status") == "data_setup_timeout":
-            raise DataSetupTimeout("admitted data path did not confirm readiness")
-        if message.get("status") == "peer_offline":
-            raise PeerOffline("control endpoint unavailable")
+        if not isinstance(message, dict):
+            raise ValueError("invalid native response")
         return message
 
     def write(self, obj):
@@ -730,6 +800,8 @@ def run(args):
     number = 0
     proc = None
     closing = None
+    pending_setup = None
+    attempt_count = 0
     hard_close_by = float("inf")
 
     def persist_final(receipt):
@@ -792,10 +864,15 @@ def run(args):
         while time.monotonic() < end:
             try:
                 poll_disconnected()
-                proc = Native(command)
-                ready = proc.read(min(end, time.monotonic() + setup_seconds))
-                if ready.get("status") != "ready":
-                    raise ConnectionError("receiver unavailable")
+                attempt_count += 1
+                pending_setup = SetupAttempt(attempt_count)
+                try:
+                    proc = Native(command, pending_setup.client_id)
+                except OSError:
+                    raise SetupFailure("startup", "engine_launch_failed", False) from None
+                ready = pending_setup.ready(proc, min(end, pending_setup.started + setup_seconds), end)
+                pending_setup.record(rec, elapsed(), session=rec.manifest["sessions"] + 1)
+                pending_setup = None
                 rec.manifest["stop_acknowledged"] = False
                 rec.manifest["sessions"] += 1
                 if args.mode != "udp":
@@ -1126,14 +1203,19 @@ def run(args):
                     rec.event("coverage_gap", elapsed(), detail="stop_unconfirmed")
                 break
             except (ConnectionError, BrokenPipeError, Deadline) as exc:
-                abandon_session("control_or_feedback_interrupted")
-                rec.event("coverage_gap", elapsed(), detail=type(exc).__name__)
+                if isinstance(exc, SetupFailure):
+                    pending_setup.record(rec, elapsed(), failure=exc)
+                    pending_setup = None
+                    rec.event("coverage_gap", elapsed(), detail=f"setup/{exc.stage}/{exc.cause}")
+                else:
+                    abandon_session("control_or_feedback_interrupted")
+                    rec.event("coverage_gap", elapsed(), detail=type(exc).__name__)
                 if proc:
                     proc.close()
                     proc = None
                 if time.monotonic() >= end:
                     break
-                if rec.manifest["sessions"] == 0 and not isinstance(exc, (PeerOffline, Deadline, DataSetupTimeout)):
+                if rec.manifest["sessions"] == 0 and isinstance(exc, SetupFailure) and not exc.retryable:
                     raise
                 if args.manual_resume and rec.manifest["sessions"]:
                     rec.event("manual_resume_required", elapsed())
@@ -1164,18 +1246,25 @@ def run(args):
         return 130
     except KeyboardInterrupt:
         status, reason = "interrupted", "operator_stop"
-        rec.event("coverage_gap", elapsed(), detail="interrupted window")
+        if pending_setup is None:
+            rec.event("coverage_gap", elapsed(), detail="interrupted window")
         return 130
     except BaseException as exc:
         reason = (
             "storage_full"
             if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT)
+            else f"setup_{exc.stage}_{exc.cause}" if isinstance(exc, SetupFailure)
             else type(exc).__name__
         )
         raise
     finally:
         if proc:
             proc.close()
+        if pending_setup is not None:
+            rec.reserve.unlink(missing_ok=True)
+            cause = "operator_stop" if reason == "operator_stop" else "setup_interrupted"
+            pending_setup.record(rec, elapsed(), failure=SetupFailure("startup", cause, False))
+            rec.event("coverage_gap", elapsed(), detail="setup/startup/" + cause)
         if closing is not None:
             # Keep terminalization possible when the disk reserve is needed.
             rec.reserve.unlink(missing_ok=True)

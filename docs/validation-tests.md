@@ -206,6 +206,25 @@ For a 1 Mbps bidirectional UDP run with five-second windows, field checks on a r
 
 When TCP setup ends before the first window, collect the gateway journal for the matching peer and time. Record the negotiated port, transport, prepared flow count and end reason. All prepared TCP flows in one session use the same destination port. Combined mode also binds UDP at that number. Successful UDP delivery alone does not verify TCP data-port reachability.
 
+### Reviewing a setup failure offline
+
+Keep the failed run, even when a retry reaches readiness. On builds that record structured setup attempts, review the client timeline and export the evidence without generating new traffic. Set `RUN_DIR` to the saved run directory.
+
+```sh
+cat "$RUN_DIR/setup-attempts.jsonl"
+sh validation/field.sh review "$RUN_DIR"
+```
+
+The review ZIP includes a filtered `setup-attempts.jsonl` when the client recorded one. A run with no receiver windows still produces a ZIP and the field reader returns a nonzero status. Read `stage` and `cause` together. For example, `authentication` with `eof` records that the connection closed during authentication. For failures with `os_error`, interpret the number on the reporting host’s OS. Proving a key mismatch requires independent evidence. At the gateway, inspect the service journal over the run's UTC interval and match an exact attempt ID before attributing its entries to the client attempt. For a run in the past 15 minutes, use the following on the gateway. Adjust the journal interval for an older run.
+
+```sh
+ATTEMPT_ID='paste-the-attempt_id-from-the-client-row'
+sudo journalctl -u edgewalker-server --since '15 minutes ago' --utc --no-pager |
+  grep -F -- "$ATTEMPT_ID"
+```
+
+Several clients can use the same peer address through NAT. Keep an unmatched gateway event separate. RC7 and earlier bundles cannot recover a setup stage they never recorded.
+
 ## RC7 satellite retest for TCP and combined mode
 
 Use the same RC7 package version at both sites. On a systemd gateway, after replacing the service executable and restarting the service, verify the running process. Check that the configured capacity admits 1 Mbps in each direction and that its control and negotiated data ports are reachable.

@@ -12,6 +12,7 @@ import zipfile
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from setup_diagnostics import export_setup_attempt
 from tcp_receipts import final_window_bytes, numeric_fields, tcp_final_accounting
 
 
@@ -57,6 +58,23 @@ def counts(run, rows, notes, final):
             except (KeyError, ValueError, TypeError):
                 notes.append("Unreadable window receipt at line {}.".format(number))
     return confirmed
+
+
+def write_setup_attempts(source, archive, notes):
+    """Include sanitized attempts when the recorder produced them, even on setup failure."""
+    if not source.is_file():
+        return
+    skipped = 0
+    with source.open("rb") as stream, archive.open("setup-attempts.jsonl", "w") as member:
+        for line in stream:
+            try:
+                row = export_setup_attempt(json.loads(line))
+            except (ValueError, KeyError, RecursionError):
+                skipped += 1
+                continue
+            member.write((json.dumps(row, separators=(",", ":")) + "\n").encode("ascii"))
+    if skipped:
+        notes.append(f"Omitted {skipped} invalid setup attempt record(s).")
 
 
 def main():
@@ -126,6 +144,7 @@ def main():
                         writer.writerow([row[k] for k in ("utc", "at_ms", "direction", "event")])
     with tempfile.NamedTemporaryFile(prefix="field-review-", suffix=".zip", dir=run.parent, delete=False) as out:
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            write_setup_attempts(run / "setup-attempts.jsonl", archive, notes)
             archive.writestr("session-summary.json", json.dumps(summary, indent=2))
             archive.writestr("tcp-windows.csv", data.getvalue())
             archive.writestr("events.csv", events.getvalue())

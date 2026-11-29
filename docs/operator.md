@@ -52,6 +52,14 @@ UDP defaults to 1,000-byte sequenced records (set `--udp-size` to 128–9,000 by
 
 TCP starts with one active connection per direction. The engine prepares up to `--flow-limit` data sockets at admission. The controller activates an additional flow when aggregate goodput stays below the offer and checks the gain. Use `--flows N` for a fixed count, within the configured flow limit. Use `--tcp-send-buffer BYTES` to request a per-socket send buffer during controlled comparisons. The raw record retains each flow's measured bytes, congestion window, retransmission counters and kernel RTT where available. A TCP-only report leaves UDP loss unavailable.
 
+### Diagnosing connection setup
+
+Builds with structured setup diagnostics record each finished connection attempt in the client's `setup-attempts.jsonl`. Start with `attempt` (the local attempt number within this run) and `status`. A failed setup has a null `session`. Once the gateway and client confirm readiness, the ready row identifies the measured session. Replacement attempts have their own rows. An interrupted recorder can leave the last outcome unknown.
+
+Use `stage` for the operation being attempted and `cause` for the failure the client observed. For example, `tcp_connect` with `timeout` means the TCP data connection did not complete in time. The row alone cannot distinguish a filtered port from a delayed or lost exchange. A failed row may also include `os_error`, the signed numeric error returned by the operating system that detected the failure. Interpret it using that platform’s error definitions. The portable `cause` remains available when the OS supplies no code. A `retryable` flag describes the retry policy. Check the next row to see whether another attempt actually ran. `at_ms` measures elapsed run time at completion, and `elapsed_ms` measures that attempt's duration.
+
+`client_attempt_id` identifies the client's local attempt. To correlate with the gateway, look for the exact `attempt_id` in its journal for the same UTC interval. The gateway may have no matching ID when an attempt fails before the peers exchange it or when it runs an older build. If the ID is absent, record gateway correlation as unknown. Historical RC7 recordings have only the diagnostics captured at the time.
+
 ### Final TCP receiver receipt
 
 At close, the peers exchange per-flow counts of 1,000-byte TCP application records. Both directions share one monotonic deadline. Sending has finished. Reads can return early when every flow is accounted for. A late arrival credits its original sending window and the deadline stays fixed. Combined mode records the TCP receipt separately from UDP sequence accounting.

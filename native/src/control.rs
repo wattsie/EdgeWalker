@@ -8,16 +8,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn read_by(s: &mut TcpStream, mut dest: &mut [u8], deadline: Instant) -> Result<()> {
+pub(crate) fn read_by(s: &mut TcpStream, mut dest: &mut [u8], deadline: Instant) -> Result<()> {
     while !dest.is_empty() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "control read deadline");
+        if remaining.is_zero() {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "socket read deadline").into(),
+            );
+        }
         s.set_read_timeout(Some(remaining))?;
         match s.read(dest) {
             Ok(0) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "peer closed control",
+                    "peer closed stream",
                 )
                 .into())
             }
@@ -100,6 +104,17 @@ impl Control {
 mod tests {
     use super::*;
     use std::net::{Shutdown, TcpListener};
+
+    #[test]
+    fn expired_read_deadline_is_identifiable_without_an_os_errno() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        let error = read_by(&mut socket, &mut [0; 1], Instant::now()).unwrap_err();
+        let io = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
+        assert!(io.raw_os_error().is_none());
+    }
 
     #[test]
     fn incomplete_frame_returns_no_message() {

@@ -140,6 +140,7 @@ def main():
                         "rates.py",
                         "records.py",
                         "tcp_receipts.py",
+                        "setup_diagnostics.py",
                         "telemetry.py",
                         "html_report.py",
                     ]
@@ -250,6 +251,8 @@ def main():
                     summary = json.loads(z.read("session-summary.json"))
                     assert summary["stop_acknowledged"] and summary["tcp_final_complete"]
                     assert not summary["evidence_notes"] and not summary["tcp_final_notes"]
+                    attempt = json.loads(z.read("setup-attempts.jsonl"))
+                    assert attempt["status"] == "ready" and attempt["session"] == 1
             finally:
                 server.terminate()
                 server.wait(timeout=5)

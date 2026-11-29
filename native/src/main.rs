@@ -4,6 +4,7 @@ mod engine;
 mod history;
 #[allow(unsafe_code)]
 mod host;
+mod setup;
 #[allow(unsafe_code)]
 mod tcp_stats;
 mod timing;
@@ -13,10 +14,11 @@ use control::Control;
 use engine::{Endpoint, Mode, Rates, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use setup::{Attempt, Cause, Stage};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -143,6 +145,8 @@ enum Admission {
         udp: u16,
         tcp: u16,
         token: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<String>,
         #[serde(default)]
         resize: bool,
         #[serde(default)]
@@ -447,19 +451,34 @@ enum ResizeResult {
     Rejected(Admission),
 }
 
-fn serve_session(
-    s: TcpStream,
-    key: &str,
+#[derive(Clone, Copy)]
+struct GatewayLimits {
     cap: Rates,
     ports: Option<(u16, u16)>,
     allow_overload_ms: u64,
     drain_max_ms: u64,
+}
+
+fn serve_session(
+    s: TcpStream,
+    key: &str,
+    limits: GatewayLimits,
     mut slot: Slot,
+    trace: &Attempt,
 ) -> Result<&'static str> {
-    let local = s.local_addr()?;
-    let control_peer = s.peer_addr()?;
+    let GatewayLimits {
+        cap,
+        ports,
+        allow_overload_ms,
+        drain_max_ms,
+    } = limits;
+    let (local, control_peer) = trace.at(Stage::ControlConnect, || {
+        Ok((s.local_addr()?, s.peer_addr()?))
+    })?;
     let peer = control_peer.ip();
-    let mut c = match Control::authenticate(s, key, false) {
+    let mut c = match trace.at(Stage::Authentication, || {
+        Control::authenticate(s, key, false)
+    }) {
         Ok(c) => c,
         Err(e) => {
             let mut l = slot.0.lock().unwrap();
@@ -469,89 +488,133 @@ fn serve_session(
             return Err(e);
         }
     };
-    let mut plan: Session = c.recv()?;
-    validate_session(&plan)?;
+    let mut plan: Session = trace.at(Stage::Admission, || {
+        let plan = c.recv()?;
+        validate_session(&plan)?;
+        Ok(plan)
+    })?;
     if plan.overload_ms > allow_overload_ms {
-        eprintln!("session rejected peer={peer} reason=overload");
-        c.send(&Admission::OverloadDenied {
-            allowed_ms: allow_overload_ms,
+        eprintln!(
+            "session rejected attempt_id={} peer={peer} reason=overload",
+            trace.id
+        );
+        trace.at(Stage::Admission, || {
+            c.send(&Admission::OverloadDenied {
+                allowed_ms: allow_overload_ms,
+            })
         })?;
+        trace.failure(Stage::Admission, Cause::OverloadRejected, None);
         return Ok("overload_rejected");
     }
     let mut remaining_overload = plan.overload_ms;
     let mut reservation = reserved_rates(&plan, plan.max);
     if let Err(rejection) = slot.reserve(cap, reservation) {
-        eprintln!("session rejected peer={peer} reason=capacity");
-        c.send(&rejection)?;
+        eprintln!(
+            "session rejected attempt_id={} peer={peer} reason=capacity",
+            trace.id
+        );
+        trace.at(Stage::Admission, || c.send(&rejection))?;
+        trace.failure(Stage::Admission, Cause::CapacityRejected, None);
         return Ok("capacity_rejected");
     }
     let Some(DataPorts {
         port,
         udp,
         tcp: listener,
-    }) = slot.allocate_ports(local, ports, plan.mode)?
+    }) = trace.at(Stage::Admission, || {
+        Ok(slot.allocate_ports(local, ports, plan.mode)?)
+    })?
     else {
         let (first, last) = ports.unwrap_or((0, 0));
-        eprintln!("session rejected peer={peer} reason=data_ports");
-        c.send(&Admission::DataPortsUnavailable { first, last })?;
+        eprintln!(
+            "session rejected attempt_id={} peer={peer} reason=data_ports",
+            trace.id
+        );
+        trace.at(Stage::Admission, || {
+            c.send(&Admission::DataPortsUnavailable { first, last })
+        })?;
+        trace.failure(Stage::Admission, Cause::PortsExhausted, None);
         return Ok("ports_exhausted");
     };
     eprintln!(
-        "session admitted peer={peer} control_peer={control_peer} mode={:?} tcp_port={:?} udp_port={:?} forward_max_bps={} return_max_bps={} prepared_flows={}",
-        plan.mode,listener.as_ref().map(|_|port),udp.as_ref().map(|_|port),plan.max.forward,plan.max.reverse,plan.flow_limit
+        "session admitted attempt_id={} peer={peer} control_peer={control_peer} mode={:?} tcp_port={:?} udp_port={:?} forward_max_bps={} return_max_bps={} prepared_flows={}",
+        trace.id,plan.mode,listener.as_ref().map(|_|port),udp.as_ref().map(|_|port),plan.max.forward,plan.max.reverse,plan.flow_limit
     );
-    let token = random()?;
-    c.send(&Admission::Ready {
-        udp: if udp.is_some() { port } else { 0 },
-        tcp: if listener.is_some() { port } else { 0 },
-        token,
-        resize: true,
-        reconcile: true,
-        drain_max_ms,
+    let token = trace.at(Stage::Admission, random)?;
+    trace.at(Stage::Admission, || {
+        c.send(&Admission::Ready {
+            udp: if udp.is_some() { port } else { 0 },
+            tcp: if listener.is_some() { port } else { 0 },
+            token,
+            attempt_id: Some(trace.id.clone()),
+            resize: true,
+            reconcile: true,
+            drain_max_ms,
+        })
     })?;
-    // The client opens its admitted sockets in order before acknowledging the join.
-    c.0.set_read_timeout(Some(join_timeout(plan.mode, plan.flow_limit)))?;
-    ensure!(c.recv::<String>()? == "joined", "missing data setup");
-    c.0.set_read_timeout(Some(Duration::from_secs(5)))?;
+    trace.at(Stage::JoinControl, || {
+        c.0.set_read_timeout(Some(join_timeout(plan.mode, plan.flow_limit)))?;
+        ensure!(c.recv::<String>()? == "joined", "missing data setup");
+        c.0.set_read_timeout(Some(Duration::from_secs(5)))?;
+        Ok(())
+    })?;
     let mut tcp = Vec::new();
     if let Some(listener) = &listener {
-        listener.set_nonblocking(true)?;
+        trace.at(Stage::TcpAccept, || Ok(listener.set_nonblocking(true)?))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         for index in 0..plan.flow_limit {
-            let (mut flow, addr) = accept_by(listener, deadline).context("tcp_accept")?;
-            ensure!(addr.ip() == peer, "unexpected data peer");
-            flow.set_read_timeout(Some(
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .context("tcp_join_timeout")?,
-            ))?;
-            let mut proof = [0; 32];
-            flow.read_exact(&mut proof).context("tcp_token_read")?;
-            ensure!(proof == token, "invalid data token");
-            io_settings(&flow, plan.tcp_send_buffer)?;
-            eprintln!("tcp flow joined control_peer={control_peer} flow={} data_peer={addr} data_port={port}", index+1);
+            let (mut flow, addr) = trace.at(Stage::TcpAccept, || {
+                let (flow, addr) = accept_by(listener, deadline)?;
+                ensure!(addr.ip() == peer, "unexpected data peer");
+                Ok((flow, addr))
+            })?;
+            trace.at(Stage::TcpToken, || {
+                // Use one accept-and-proof deadline across all prepared sockets,
+                // including short reads while the token is still arriving.
+                let mut proof = [0; 32];
+                control::read_by(&mut flow, &mut proof, deadline)?;
+                ensure!(proof == token, "invalid data token");
+                Ok(())
+            })?;
+            trace.at(Stage::TcpConfigure, || {
+                io_settings(&flow, plan.tcp_send_buffer)
+            })?;
+            eprintln!("tcp flow joined attempt_id={} control_peer={control_peer} flow={} data_peer={addr} data_port={port}", trace.id,index+1);
             tcp.push(engine::Flow::new(flow));
         }
     }
     if let Some(udp) = &udp {
-        udp.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut buf = [0; 33];
-        let (n, addr) = udp.recv_from(&mut buf).context("udp_join_receive")?;
-        ensure!(
-            n == 32 && buf[..32] == token && addr.ip() == peer,
-            "invalid UDP join"
-        );
-        udp.connect(addr)?;
-        let challenge = random()?;
-        udp.send(&challenge)?;
-        ensure!(
-            c.recv::<[u8; 32]>()? == challenge,
-            "UDP reachability failed"
-        );
-        udp.set_read_timeout(Some(Duration::from_millis(30)))?;
+        trace.at(Stage::UdpJoin, || {
+            udp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut buf = [0; 33];
+            let (n, addr) = udp.recv_from(&mut buf)?;
+            ensure!(
+                n == 32 && buf[..32] == token && addr.ip() == peer,
+                "invalid UDP join"
+            );
+            udp.connect(addr)?;
+            Ok(())
+        })?;
+        trace.at(Stage::UdpChallenge, || {
+            let challenge = random()?;
+            udp.send(&challenge)?;
+            ensure!(
+                c.recv::<[u8; 32]>()? == challenge,
+                "UDP reachability failed"
+            );
+            udp.set_read_timeout(Some(Duration::from_millis(30)))?;
+            Ok(())
+        })?;
     }
-    c.send(&"ready")?;
-    c.0.set_read_timeout(Some(Duration::from_secs(20)))?;
+    trace.at(Stage::ReadyControl, || {
+        c.send(&"ready")?;
+        c.0.set_read_timeout(Some(Duration::from_secs(20)))?;
+        Ok(())
+    })?;
+    eprintln!(
+        "{}",
+        json!({"status":"ready","attempt_id":trace.id,"elapsed_ms":trace.elapsed_ms()})
+    );
     let origin = Instant::now();
     let mut prev = 0;
     let mut base = 0;
@@ -690,6 +753,12 @@ fn server(
     );
     let ledger = Shared::default();
     let key = Arc::new(key);
+    let limits = GatewayLimits {
+        cap,
+        ports,
+        allow_overload_ms,
+        drain_max_ms,
+    };
     for sock in listener.incoming() {
         let s = sock?;
         let control_peer = s.peer_addr()?;
@@ -707,28 +776,23 @@ fn server(
         drop(l);
         let slot = Slot(ledger.clone(), peer, Rates::default(), None);
         let key = key.clone();
+        let trace = Attempt::new(true)?;
         thread::spawn(move || {
-            let started = Instant::now();
-            let outcome = serve_session(s, &key, cap, ports, allow_overload_ms, drain_max_ms, slot);
+            let outcome = serve_session(s, &key, limits, slot, &trace);
             let reason = match &outcome {
                 Ok(reason) => *reason,
-                Err(e) => match e.to_string().as_str() {
-                    "tcp_accept" => "tcp_accept",
-                    "tcp_token_read" => "tcp_token_read",
-                    "unexpected data peer" => "tcp_peer_mismatch",
-                    "invalid data token" => "tcp_token_mismatch",
-                    "udp_join_receive" => "udp_join_receive",
-                    "invalid UDP join" => "udp_peer_or_token_mismatch",
-                    "UDP reachability failed" => "udp_challenge_mismatch",
-                    "peer closed control" => "control_closed",
-                    "authentication failed" => "authentication_failed",
-                    _ => "connection_error",
-                },
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof) =>
+                {
+                    "control_closed"
+                }
+                Err(_) => "connection_error",
             };
             eprintln!(
-                "connection ended peer={peer} control_peer={control_peer} orderly={} duration_ms={} reason={reason}",
-                outcome.is_ok(),
-                started.elapsed().as_millis()
+                "connection ended attempt_id={} peer={peer} control_peer={control_peer} orderly={} duration_ms={} reason={reason}",
+                trace.id, outcome.is_ok(), trace.elapsed_ms()
             );
         });
     }
@@ -816,83 +880,101 @@ fn finish_client(
 
 fn client(addr: SocketAddr, mut plan: Session, key: &str) -> Result<()> {
     validate_session(&plan)?;
-    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).inspect_err(|e| {
-        if matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::HostUnreachable
-        ) {
-            println!("{}", json!({"status":"peer_offline"}));
-        }
+    let mut trace = Attempt::new(false)?;
+    let (sock, local) = trace.at(Stage::ControlConnect, || {
+        let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+        let local = sock.local_addr()?.ip();
+        Ok((sock, local))
     })?;
-    let local = sock.local_addr()?.ip();
-    let mut c = Control::authenticate(sock, key, true)?;
-    c.send(&plan)?;
-    let (up, tp, token, resize, reconcile, drain_max_ms) = match c.recv::<Admission>()? {
+    let mut c = trace.at(Stage::Authentication, || {
+        Control::authenticate(sock, key, true)
+    })?;
+    let admission = trace.at(Stage::Admission, || {
+        c.send(&plan)?;
+        c.recv::<Admission>()
+    })?;
+    let (up, tp, token, resize, reconcile, drain_max_ms) = match admission {
         Admission::Ready {
             udp,
             tcp,
             token,
+            attempt_id,
             resize,
             reconcile,
             drain_max_ms,
-        } => (udp, tcp, token, resize, reconcile, drain_max_ms),
-        r => bail!("admission rejected: {}", serde_json::to_string(&r)?),
+        } => {
+            if let Some(id) = attempt_id {
+                trace.at(Stage::Admission, || Attempt::validate(&id))?;
+                trace.id = id;
+                if trace.progress {
+                    println!(
+                        "{}",
+                        json!({"status":"admitted","attempt_id":trace.id,"elapsed_ms":trace.elapsed_ms()})
+                    );
+                }
+            }
+            trace.at(Stage::Admission, || {
+                ensure!(drain_max_ms <= 30000, "invalid peer drain limit");
+                Ok(())
+            })?;
+            (udp, tcp, token, resize, reconcile, drain_max_ms)
+        }
+        rejection => {
+            let cause = match &rejection {
+                Admission::Rejected { .. } => Cause::CapacityRejected,
+                Admission::OverloadDenied { .. } => Cause::OverloadRejected,
+                Admission::DataPortsUnavailable { .. } => Cause::PortsExhausted,
+                Admission::Ready { .. } => unreachable!(),
+            };
+            trace.failure(Stage::Admission, cause, None);
+            bail!("admission rejected: {}", serde_json::to_string(&rejection)?);
+        }
     };
-    ensure!(drain_max_ms <= 30000, "invalid peer drain limit");
-    let (mut tcp, udp) = (|| -> Result<_> {
-        let mut tcp = Vec::new();
-        if plan.mode != Mode::Udp {
-            for _ in 0..plan.flow_limit {
-                let mut flow = TcpStream::connect_timeout(
+    let mut tcp = Vec::new();
+    if plan.mode != Mode::Udp {
+        for _ in 0..plan.flow_limit {
+            let mut flow = trace.at(Stage::TcpConnect, || {
+                Ok(TcpStream::connect_timeout(
                     &SocketAddr::new(addr.ip(), tp),
                     DATA_CONNECT_TIMEOUT,
-                )?;
-                flow.write_all(&token)?;
-                io_settings(&flow, plan.tcp_send_buffer)?;
-                tcp.push(engine::Flow::new(flow));
-            }
+                )?)
+            })?;
+            trace.at(Stage::TcpToken, || Ok(flow.write_all(&token)?))?;
+            trace.at(Stage::TcpConfigure, || {
+                io_settings(&flow, plan.tcp_send_buffer)
+            })?;
+            tcp.push(engine::Flow::new(flow));
         }
-        let udp = UdpSocket::bind((local, 0))?;
-        if plan.mode != Mode::Tcp {
+    }
+    let udp = trace.at(Stage::UdpBind, || Ok(UdpSocket::bind((local, 0))?))?;
+    if plan.mode != Mode::Tcp {
+        trace.at(Stage::UdpJoin, || {
             udp.connect((addr.ip(), up))?;
             udp.set_read_timeout(Some(Duration::from_secs(4)))?;
             udp.send(&token)?;
-        }
-        c.send(&"joined")?;
-        if plan.mode != Mode::Tcp {
+            Ok(())
+        })?;
+    }
+    trace.at(Stage::JoinControl, || c.send(&"joined"))?;
+    if plan.mode != Mode::Tcp {
+        trace.at(Stage::UdpChallenge, || {
             let mut challenge = [0; 33];
             let length = udp.recv(&mut challenge)?;
             ensure!(length == 32, "invalid challenge");
             c.send(&challenge[..32])?;
             udp.set_read_timeout(Some(Duration::from_millis(30)))?;
-        }
+            Ok(())
+        })?;
+    }
+    trace.at(Stage::ReadyControl, || {
         ensure!(c.recv::<String>()? == "ready", "receiver unavailable");
-        Ok((tcp, udp))
-    })()
-    .inspect_err(|error| {
-        use io::ErrorKind::*;
-        if error.downcast_ref::<io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                WouldBlock
-                    | TimedOut
-                    | UnexpectedEof
-                    | ConnectionReset
-                    | BrokenPipe
-                    | ConnectionAborted
-                    | ConnectionRefused
-            )
-        }) {
-            println!("{}", json!({"status":"data_setup_timeout"}));
-        }
+        c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
+        Ok(())
     })?;
-    c.0.set_read_timeout(Some(Duration::from_secs(15)))?;
     println!(
         "{}",
-        json!({"status":"ready","version":1,"resize":resize,"drain_max_ms":drain_max_ms,"tcp_port":tp,"udp_port":up})
+        json!({"status":"ready","version":1,"resize":resize,"drain_max_ms":drain_max_ms,
+            "tcp_port":tp,"udp_port":up,"attempt_id":trace.id,"elapsed_ms":trace.elapsed_ms()})
     );
     let mut expected_peer_base = 0;
     let mut prev = 0;
@@ -1151,11 +1233,14 @@ mod tests {
                 serve_session(
                     socket,
                     key,
-                    rates,
-                    None,
-                    0,
-                    5000,
+                    GatewayLimits {
+                        cap: rates,
+                        ports: None,
+                        allow_overload_ms: 0,
+                        drain_max_ms: 5000,
+                    },
                     Slot(shared, peer.ip(), Rates::default(), None),
+                    &Attempt::new(true)?,
                 )
             });
             let mut channel = Control::authenticate(TcpStream::connect(addr)?, key, true)?;
@@ -1197,6 +1282,53 @@ mod tests {
             ensure!(channel.recv::<String>()? == "stopped");
             ensure!(server.join().unwrap()? == "stopped");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_udp_readiness_is_a_protocol_failure_before_any_window() -> Result<()> {
+        let control = TcpListener::bind("127.0.0.1:0")?;
+        let addr = control.local_addr()?;
+        let key = "test-only-fixture";
+        let gateway = thread::spawn(move || -> Result<()> {
+            let udp = UdpSocket::bind("127.0.0.1:0")?;
+            udp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let socket = control.accept()?.0;
+            let mut c = Control::authenticate(socket, key, false)?;
+            let _plan: Session = c.recv()?;
+            c.send(&Admission::Ready {
+                udp: udp.local_addr()?.port(),
+                tcp: 0,
+                token: random()?,
+                attempt_id: Some(Attempt::new(true)?.id),
+                resize: false,
+                reconcile: false,
+                drain_max_ms: 0,
+            })?;
+            assert_eq!(c.recv::<String>()?, "joined");
+            let (_, peer) = udp.recv_from(&mut [0; 32])?;
+            udp.send_to(&[0; 1], peer)?;
+            Ok(())
+        });
+        let plan = Session {
+            version: 1,
+            mode: Mode::Udp,
+            max: Rates {
+                forward: 400000,
+                reverse: 0,
+            },
+            flow_limit: 1,
+            timing_every: 0,
+            tcp_send_buffer: None,
+            udp_size: 1000,
+            overload_ms: 0,
+        };
+        let error = client(addr, plan, key).unwrap_err();
+        gateway.join().unwrap()?;
+        assert_eq!(
+            error.to_string(),
+            "setup failure at UdpChallenge: ProtocolError"
+        );
         Ok(())
     }
 

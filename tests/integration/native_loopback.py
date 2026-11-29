@@ -181,7 +181,12 @@ class NativeLoopback(unittest.TestCase):
         out, err = p.communicate(timeout=3)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("OverloadDenied", err)
-        self.assertFalse(out)
+        failure = json.loads(out)
+        self.assertEqual(failure["status"], "setup_failure")
+        self.assertEqual(failure["stage"], "admission")
+        self.assertEqual(failure["cause"], "overload_rejected")
+        self.assertIs(failure["retryable"], False)
+        self.assertRegex(failure["attempt_id"], r"^[0-9a-f]{32}$")
 
     def test_wrong_key(self):
         # The server retains its original key in memory.
@@ -189,7 +194,15 @@ class NativeLoopback(unittest.TestCase):
         p = self.client(800000, 0)
         out, _ = p.communicate(timeout=6)
         self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(out, "")
+        failure = json.loads(out)
+        self.assertEqual(failure["status"], "setup_failure")
+        self.assertEqual(failure["stage"], "authentication")
+        # The initiator may observe the peer's close before a local crypto
+        # check fails. Both observations are terminal during authentication.
+        self.assertIn(failure["cause"], {"eof", "reset", "authentication_failed"})
+        self.assertIs(failure["retryable"], False)
+        self.assertGreaterEqual(failure["elapsed_ms"], 0)
+        self.assertRegex(failure["attempt_id"], r"^[0-9a-f]{32}$")
 
 
 if __name__ == "__main__":
