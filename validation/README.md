@@ -1,6 +1,6 @@
 # Field TCP accounting check
 
-Use this kit on the client with EdgeWalker 0.2.2 RC7 at both sites. An active gateway running the matching build can stay running. Verify its running version and available data ports in the offline validation guide. Confirm the client has the matching key in its normal config file and the test route crosses the intended interface. Run from a writable directory with enough space for the local recordings. The scripts use the local package, the installed edgewalker on PATH, or the explicit path in EDGEWALKER_CLI. The legacy Linux package provides its interpreter in runtime/bin/python3.11.
+Use this kit on the client with EdgeWalker 0.2.2 RC8 at both sites. An active gateway running the matching build can stay running. Verify its running version and available data ports in the offline validation guide. Confirm the client has the matching key in its normal config file and the test route crosses the intended interface. Run from a writable directory with enough space for the local recordings. The scripts use the local package, the installed edgewalker on PATH, or the explicit path in EDGEWALKER_CLI. The legacy Linux package provides its interpreter in runtime/bin/python3.11.
 
 ## First run
 
