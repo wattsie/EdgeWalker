@@ -1,6 +1,6 @@
 # Field TCP accounting check
 
-Use this kit on the client with EdgeWalker 0.2.2 RC8 at both sites. An active gateway running the matching build can stay running. Verify its running version and available data ports in the offline validation guide. Confirm the client has the matching key in its normal config file and the test route crosses the intended interface. Run from a writable directory with enough space for the local recordings. The scripts use the local package, the installed edgewalker on PATH, or the explicit path in EDGEWALKER_CLI. The legacy Linux package provides its interpreter in runtime/bin/python3.11.
+Use this kit on the client with EdgeWalker 0.2.2 RC9 at both sites. An active gateway running the matching build can stay running. Verify its running version and available data ports in the offline validation guide. Confirm the client has the matching key in its normal config file and the test route crosses the intended interface. Run from a writable directory with enough space for the local recordings. The scripts use the local package, the installed edgewalker on PATH, or the explicit path in EDGEWALKER_CLI. The legacy Linux package provides its interpreter in runtime/bin/python3.11.
 
 ## First run
 
@@ -42,3 +42,8 @@ Compare `written_bytes`, `cutoff_bytes`, `through_drain_bytes` and `final_receiv
 In `session-summary.json`, inspect `tcp_final_complete`, each session's close status, `budget_ms`, `wait_ms` and each active flow's `outstanding_records`. A successful baseline has one completed session, positive receiver delivery in both directions, an acknowledged stop and zero outstanding records. Check terminal monitoring separately. A deadline can leave a measured deficit or an unknown count. Empty final-count CSV cells mean evidence was unavailable or could not be reconciled. Preserve these ZIPs for review.
 
 Use both endpoints' default finish settings for the first comparison. The default client minimum is 250 ms, the maximum 5000 ms, the RTT multiplier 3 and the added jitter allowance 100 ms. The client uses a fresh application-level control RTT and the gateway can lower the cap. Both directions and all TCP flows share one deadline. See the [operator guide](../docs/operator.md#final-tcp-receiver-receipt) for flags and plan settings. Reviewing an archived RC6 run preserves its original counters and marks final-receipt evidence unavailable.
+
+
+## UDP loss-policy field comparison
+
+For a 20 Mbps return test, use the [RC9 UDP field procedure](../docs/validation-tests.md#udp-return-test-with-startup-grace). It covers the strict baseline, opt-in grace and tolerance settings, menu edits and measurements to retain. The three `field.sh` traffic profiles in this folder run TCP. UDP comparisons use the launcher commands in the field guide and their original run directories.

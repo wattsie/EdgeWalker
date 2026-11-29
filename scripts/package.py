@@ -185,6 +185,13 @@ def main():
             actual = subprocess.check_output([cli, flag], text=True, env=env).strip()
             if actual != f"edgewalker {version}":
                 raise ValueError(f"packaged launcher returned unexpected version: {actual}")
+        replay = subprocess.check_output([cli, "replay", cli.parent / "examples/udp20-return-loss.json"],
+                                         text=True, env=env)
+        decisions = [json.loads(line) for line in replay.splitlines()][1:]
+        if (len(decisions) != 12 or decisions[0]["reason"] != "loss_grace_hold"
+                or sum(r["lost"] for r in decisions) != 790
+                or sum(r["reason"] == "tolerated_at_ceiling" for r in decisions) != 2):
+            raise ValueError("packaged field replay did not reproduce the expected decisions")
         with tempfile.TemporaryDirectory() as smoke:
             config = Path(smoke) / "key.json"
             with config.open("x") as f:

@@ -138,7 +138,7 @@ def report(directory):
         path = directory / filename
         sums = {}
         rows = measured_ms = cohort_bytes = 0
-        last_reason = last_clean = None
+        last_reason = last_clean = last_tolerated = None
         has_cohort = True
         if path.exists():
             with path.open() as f:
@@ -154,6 +154,7 @@ def report(directory):
 
                     last_reason = row.get("reason")
                     last_clean = int(row["last_clean_bps"]) if row.get("last_clean_bps") else None
+                    last_tolerated = int(row["last_tolerated_bps"]) if row.get("last_tolerated_bps") else None
                     measured_ms += int(row["end_ms"]) - int(row["start_ms"])
                     if row.get("udp_sent"):
                         size = manifest["settings"][name].get("udp_size", 1000)
@@ -194,6 +195,7 @@ def report(directory):
             )
         result["directions"][name] = dict(
             windows=rows, last_reason=last_reason, last_verified_clean_bps=last_clean,
+            last_tolerated_bps=last_tolerated,
             active_delivered_bps=sums["whole"]["received_bytes"] * 8000 // measured_ms if measured_ms else None,
             udp_cohort_bytes=cohort_bytes if has_cohort and sums.get("whole", {}).get("udp_sent") else None,
             udp_cohort_bps=cohort_bytes * 8000 // measured_ms if has_cohort and measured_ms and sums["whole"]["udp_sent"] else None,

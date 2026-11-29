@@ -1,5 +1,6 @@
 """Line-oriented controls for a local terminal or SSH session."""
 from rates import display_rate, rate_bps
+from replay import LOSS_POLICY_DEFAULTS
 from argparse import ArgumentTypeError
 import getpass
 import json
@@ -103,9 +104,15 @@ class LiveMenu:
             for d, live in active.items():
                 print(f"{d}: reserved {display_rate(self.reservations[d])}, ceiling {display_rate(settings[d]['ceiling_bps'])}, "
                       f"next offer {display_rate(live.c.rate)}, flows {live.flows}, state {live.c.state}", file=sys.stderr)
+                if self.mode == "udp":
+                    cfg = settings[d]
+                    print(f"  UDP loss grace {cfg['loss_grace_ms']} ms, tolerance {cfg['loss_tolerance_pct']}%, "
+                          f"severe threshold {cfg['severe_loss_pct']}%", file=sys.stderr)
             return end
         if parts == ["help"]:
             print(HELP, file=sys.stderr)
+            if self.mode == "udp":
+                print("UDP loss settings: " + ", ".join(LOSS_POLICY_DEFAULTS), file=sys.stderr)
             return end
         try:
             if parts[:1] == ["save"]:
@@ -135,7 +142,10 @@ class LiveMenu:
                 return time.monotonic() + seconds
             if len(parts) == 4 and parts[0] == "set" and parts[1] in active:
                 _, direction, field, raw = parts
-                if field not in ("start_bps", "ramp_step_bps", "probe_step_bps", "probe_ms",
+                policy_edit = field in LOSS_POLICY_DEFAULTS
+                if policy_edit and self.mode != "udp":
+                    raise ValueError("loss grace, tolerance and severe loss settings require UDP mode")
+                if not policy_edit and field not in ("start_bps", "ramp_step_bps", "probe_step_bps", "probe_ms",
                                  "feedback_ms", "hold_ms", "suspend_ms", "settle_ms", "window_ms",
                                  "min_packets", "early_loss_count", "minimum_bps", "minimum_action",
                                  "persistent_steps", "growth_us", "observe_ms", "min_gain_bps",
@@ -147,18 +157,23 @@ class LiveMenu:
                     value = raw == "true"
                 elif field.endswith("_bps"):
                     value = rate_bps(raw)
+                elif field.endswith("_pct"):
+                    value = float(raw)
                 else:
                     value = raw if field == "minimum_action" else int(raw)
                 if field == "target_bps" and value < 1:
                     raise ValueError("target must be positive")
                 validated = validate(direction, {field: value})
                 live = active[direction]
+                policy_changed = policy_edit and settings[direction][field] != value
                 settings[direction].update(validated)
                 if "delay_policy" not in validated:
                     settings[direction].pop("delay_policy", None)
                 live.c.delay_policy = validated.get("delay_policy")
+                if policy_changed:
+                    live.reset_loss_policy()
                 record("operator_set_" + field, direction, value)
-                print("Setting accepted.", file=sys.stderr)
+                print("Setting accepted for the next window.", file=sys.stderr)
                 return end
             if len(parts) != 3 or parts[1] not in active:
                 raise ValueError("choose an active direction; type help for commands")

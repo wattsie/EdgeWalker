@@ -22,7 +22,7 @@ from live_menu import LiveMenu, OperatorStop, setup
 from html_report import write_html
 from rates import display_rate, normalize_rates, rate_argument
 from records import Records, report, timestamp
-from replay import Direction, integer, replay
+from replay import Direction, LOSS_POLICY_DEFAULTS, integer, replay
 from setup_diagnostics import ATTEMPT_ID, NATIVE_SETUP_CAUSES, NATIVE_SETUP_STAGES
 from telemetry import InterfaceMonitor
 
@@ -319,15 +319,35 @@ class LiveDirection:
         self.previous_offer = None
         self.previous_lost = 0
         self.previous_window = None
+        self.previous_grace = False
+        self.previous_ms = 0
         self.sparse_transit = []
         self.sparse_boundary = None
         self.suspended = False
         self.settle_left = cfg.get("settle_ms", 0)
 
+    def reset_loss_policy(self):
+        self.c.load_loss_policy()
+        self.c.reset_window()
+        self.c.reset_plateau()
+        self.c.edge = self.c.last_tolerated = self.c.tolerated_delay = None
+        self.c.checking_offer = None
+        self.c.successful_probes = 0
+        self.c.recovering_delay = False
+        if self.c.state == "delay_hold":
+            self.c.state = "revalidate"
+        self.prev_loss = self.prev_rate = None
+        self.loss_steps = 0
+
     def update(self, sender, receiver, ms, start, stop, overload=False):
         c = self.c
         cfg = c.settings
         offer = c.rate
+        policy = self.mode == "udp" and c.loss_policy_enabled
+        grace = self.mode == "udp" and c.observe_offer(start, start + ms) and policy
+        if grace:
+            c.edge = None
+        loss_evidence = {}
         state = c.state
         phase_state = c.before_delay_hold if state == "delay_hold" else state
         phase = {"ramp": "ramp", "probe": "probe"}.get(phase_state, "steady")
@@ -404,6 +424,17 @@ class LiveDirection:
             and self.previous_window == prior.get("window")
         ):
             late_loss = max(0, prior["lost"] - self.previous_lost)
+        prior_severe = False
+        prior_backoff = pending and not lost and late_loss >= cfg["early_loss_count"]
+        if policy:
+            prior_sent = prior.get("sent", 0)
+            prior_severe = bool(late_loss and c.severe_loss(prior["lost"], prior_sent))
+            prior_qualified = self.previous_ms >= cfg["window_ms"] and prior_sent >= cfg["min_packets"]
+            prior_backoff = (late_loss and prior_sent and not self.previous_grace
+                             and not c.tolerated_loss(prior["lost"], prior_sent)
+                             and (prior_qualified or prior["lost"] >= cfg["early_loss_count"]))
+        self.previous_ms = ms
+        self.previous_grace = grace
         self.previous_lost = lost
         self.previous_offer = offer
         active_flows = self.flows
@@ -426,13 +457,20 @@ class LiveDirection:
             c.edge = None
             c.reset_window()
             c.reset_plateau()
-        elif pending and not lost and late_loss >= cfg["early_loss_count"]:
+        elif policy and c.severe_loss(lost, tx):
+            c.loss_backoff()
+            reason = "severe_loss_backoff"
+        elif prior_severe or prior_backoff:
             c.loss_backoff()
             if offer > cfg["minimum_bps"]:
                 c.rate = max(c.rate, cfg["minimum_bps"])
-            reason = "confirmed_prior_window_loss_backoff"
-        elif settling and lost < cfg["early_loss_count"]:
-            reason = "settling"
+            reason = ("confirmed_prior_severe_loss_backoff" if prior_severe
+                      else "confirmed_prior_window_loss_backoff")
+        elif settling and (lost < cfg["early_loss_count"] or policy and (grace or c.tolerated_loss(lost, tx))):
+            if policy and lost:
+                c.edge = None
+                c.reset_window()
+            reason = "loss_grace_hold" if policy and grace and lost else "settling"
         elif (
             self.mode != "udp"
             and not cfg["fixed_flows"]
@@ -487,10 +525,11 @@ class LiveDirection:
             reason = "trailing_delivery_unverified"
             # Delay can justify holding or backing off before the trailing
             # sequences arrive. An open range can never verify a clean offer.
+            delay_reference = c.last_clean if c.last_clean is not None else c.last_tolerated
             if (
                 ms >= cfg["window_ms"]
-                and c.last_clean is not None
-                and (c.rate >= c.last_clean or c.state == "delay_hold" or c.recovering_delay)
+                and delay_reference is not None
+                and (c.rate >= delay_reference or c.state == "delay_hold" or c.recovering_delay)
                 and growth is not None
                 and growth >= cfg["growth_us"]
             ):
@@ -499,7 +538,7 @@ class LiveDirection:
                 )
         elif (
             self.mode == "udp"
-            and not lost
+            and (not lost or policy and c.tolerated_loss(lost, tx) and not pending)
             and (offer * ms / 8000 - tx * udp_size)
             > max(2000, offer * ms / 8000 * 0.05)
         ):
@@ -522,7 +561,9 @@ class LiveDirection:
             if self.mode == "udp":
                 event["same_stream_windows"] = True
                 event["udp_quantum_bps"] = (udp_size * 8000 + ms - 1) // ms
-            reason = c.feedback(event, stop, {})
+            if policy:
+                event["pending_tail"] = bool(pending)
+            reason = c.feedback(event, stop, loss_evidence)
         else:
             reason = "no_sender_evidence"
         self.sequence += tx
@@ -534,7 +575,9 @@ class LiveDirection:
             c.rate = max(c.rate, min(offer, floor))
             if c.rate == offer:
                 reason = "measurement_floor_hold"
-        if tx and lost:
+        actionable_loss = lost and (not policy or c.severe_loss(lost, tx)
+                                    or not grace and not c.tolerated_loss(lost, tx))
+        if tx and actionable_loss:
             fraction = lost / tx
             if self.prev_loss is not None and offer < self.prev_rate:
                 self.loss_steps = (
@@ -584,6 +627,12 @@ class LiveDirection:
             next_bps=0 if self.suspended else c.rate,
             last_clean_bps=c.last_clean,
             edge_bps=c.edge,
+            tolerated_rate_bps=loss_evidence.get("tolerated_rate_bps"),
+            last_tolerated_bps=c.last_tolerated,
+            loss_grace_active=grace if self.mode == "udp" else None,
+            loss_grace_ms=c.grace_ms if self.mode == "udp" else None,
+            loss_tolerance_pct=cfg.get("loss_tolerance_pct", 0) if self.mode == "udp" else None,
+            severe_loss_pct=cfg.get("severe_loss_pct", 10) if self.mode == "udp" else None,
             target_bps=cfg["target_bps"],
             reason=reason,
             udp_sent=tx if self.mode != "tcp" else None,
@@ -607,6 +656,11 @@ class LiveDirection:
         )
 
 
+def loss_policy_flags(args, prefix=""):
+    return {key: value for key in LOSS_POLICY_DEFAULTS
+            if (value := getattr(args, prefix + key, None)) is not None}
+
+
 def plan(args, overrides=None):
     if overrides is None:
         overrides = json.loads(args.plan.read_text()) if args.plan else {}
@@ -614,12 +668,17 @@ def plan(args, overrides=None):
             drain_settings(args, overrides.pop("drain", {}))
     if not isinstance(overrides, dict) or set(overrides) - set(DIRECTIONS):
         raise ValueError("plan must contain forward and/or return objects")
+    pure_udp = getattr(args, "mode", "udp") == "udp"
+    common_policy = loss_policy_flags(args)
     settings = {}
     for name in DIRECTIONS:
+        direction_policy = loss_policy_flags(args, name + "_")
         extra = overrides.get(name, {})
         if not isinstance(extra, dict):
             raise ValueError("direction settings must be an object")
         extra = normalize_rates(extra)
+        if not pure_udp and (common_policy or direction_policy or LOSS_POLICY_DEFAULTS.keys() & extra.keys()):
+            raise ValueError("loss grace, tolerance and severe loss settings require UDP mode")
         maximum = getattr(args, name + "_max")
         if maximum is None:
             maximum = extra.get("ceiling_bps", 0)
@@ -627,8 +686,8 @@ def plan(args, overrides=None):
             raise ValueError("conflicting directional maxima")
         integer(maximum, "ceiling_bps")
         if not maximum:
-            if extra:
-                raise ValueError("configured direction needs a positive maximum")
+            if extra or direction_policy:
+                raise ValueError(f"configured {name} direction needs a positive maximum")
             continue
         initial = min(maximum, getattr(args, name + "_start") or maximum)
         cfg = dict(
@@ -656,11 +715,15 @@ def plan(args, overrides=None):
             initial_flows=1 if args.flows is None else args.flows,
             fixed_flows=args.flows is not None,
         )
+        if pure_udp:
+            cfg.update(LOSS_POLICY_DEFAULTS)
         if set(extra) - set(cfg):
             raise ValueError(
                 "unknown directional setting: " + str(set(extra) - set(cfg))
             )
         cfg.update(extra)
+        cfg.update(common_policy)
+        cfg.update(direction_policy)
         if getattr(args, name + "_start") is not None:
             cfg["start_bps"] = getattr(args, name + "_start")
         for key in (
@@ -901,6 +964,11 @@ def run(args):
 
                 def validate_edit(direction, changes):
                     test_args = copy.copy(args)
+                    # The live settings already include the startup CLI overrides.
+                    # Replaying them here would silently undo an operator's edit.
+                    for key in LOSS_POLICY_DEFAULTS:
+                        for prefix in ("", "forward_", "return_"):
+                            setattr(test_args, prefix + key, None)
                     for d in DIRECTIONS:
                         setattr(test_args, d + "_max", None)
                         setattr(test_args, d + "_start", None)
@@ -1170,12 +1238,15 @@ def run(args):
                                 edge_bps=None,
                                 last_clean_bps=last_clean,
                             )
+                        if link == "down" and "tolerated_rate_bps" in row:
+                            row.update(tolerated_rate_bps=None, last_tolerated_bps=active[n].c.last_tolerated,
+                                       loss_grace_active=False)
                         row.update(session=rec.manifest["sessions"], window=number)
                         pending_rows[n] = row
                     probes = [
                         n
                         for n, row in pending_rows.items()
-                        if row["reason"] == "upward_probe"
+                        if row["reason"] in ("upward_probe", "tolerated_probe")
                     ]
                     if len(probes) == 2:
                         admitted = next(n for n in probes if n != last_probe)
@@ -1358,6 +1429,16 @@ def main():
         action="store_true",
         help="require SIGUSR1 before resuming after suspension or connection loss",
     )
+    for key, value_type, description in (
+        ("loss_grace_ms", int, "UDP loss grace after an offered-rate change in ms (0..60000, default 0)"),
+        ("loss_tolerance_pct", float, "UDP tolerated loss percentage (default 0)"),
+        ("severe_loss_pct", float, "UDP severe-loss threshold in percent (default 10, above tolerance)"),
+    ):
+        option = key.replace("_", "-")
+        p.add_argument("--" + option, type=value_type, help=description)
+        for direction in DIRECTIONS:
+            p.add_argument(f"--{direction}-{option}", type=value_type,
+                           help=f"{direction} override for --{option}")
     for n in DIRECTIONS:
         p.add_argument("--" + n + "-max", type=rate_argument, metavar="RATE")
         p.add_argument("--" + n + "-start", type=rate_argument, metavar="RATE")
@@ -1403,12 +1484,14 @@ def main():
                 rate = direction["active_delivered_bps"]
                 loss = whole.get("udp_loss_pct")
                 clean = direction["last_verified_clean_bps"]
+                tolerated = direction["last_tolerated_bps"]
+                tolerated_text = f"last loss-tolerated {display_rate(tolerated)}, " if tolerated else ""
                 cohort = direction["udp_cohort_bps"]
                 cohort_text = f"UDP sender-window delivery {display_rate(cohort)}, " if cohort is not None else ""
                 print(f"{name}: receiver-cutoff delivery {display_rate(rate) if rate is not None else 'unknown'}, "
                       f"{cohort_text}UDP loss {f'{loss:.2f}%' if loss is not None else 'n/a'}, "
                       f"pending {whole.get('udp_pending', 0)}, last verified {display_rate(clean) if clean else 'unknown'}, "
-                      f"verdict {direction['last_reason'] or 'unverified'}")
+                      f"{tolerated_text}verdict {direction['last_reason'] or 'unverified'}")
         return code
 
 

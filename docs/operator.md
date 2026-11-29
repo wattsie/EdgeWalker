@@ -95,6 +95,31 @@ Save the example JSON as `forward-plan.json`. From the client terminal, launch a
 
 The CLI's `--window-ms` sets the common native sampling interval. The per-direction window and packet gates set minimum evidence for a clean decision. Timing-aware control uses successive thirds of receiver transit samples. Absolute one-way delay needs synchronised clocks. Excess delay uses a directional baseline and growth uses within-stream changes. For an open UDP sequence range the controller compares receiver-interval arrival rates across the hold. It can use newly arrived timing samples from the previous window when both windows had the same offer. The series records the timing source and throughput used for that decision. Set `loss_only` to true to use loss-driven UDP decisions. Controller thresholds are provisional.
 
+### UDP loss policy
+
+The default controller qualifies a clean UDP offer only after fresh reports meet the packet-count and elapsed-time gates with zero observed in-order losses. Pure UDP runs also accept an optional startup/increase grace time, a steady-state loss tolerance and a severe-loss threshold. Configure them independently for each active direction.
+
+| Setting | Range and default | Effect |
+|---|---|---|
+| `loss_grace_ms` | Integer 0–60000 ms, default 0 | Starts with the first measured interval after startup or an actual rate increase. The controller holds the offer through wholly enclosed intervals, including zero-loss intervals, and defers rate qualification. An interval that straddles expiry can trigger loss backoff. A fresh post-grace interval is needed to qualify a clean or tolerated rate. Severe loss, feedback and delay controls still apply. |
+| `loss_tolerance_pct` | Percentage, default 0 | After grace, a fully observed, qualified interval with positive loss at or below this percentage can sustain the offer or support the next ramp or probe step. |
+| `severe_loss_pct` | Percentage, default 10 | With the optional policy active, fresh loss at or above this threshold triggers immediate backoff, including during grace. |
+
+Enter a percentage in percentage points. For example, `0.1` means one lost packet in 1,000. Both percentages must be finite and satisfy `0 <= loss_tolerance_pct < severe_loss_pct <= 100`. The common options are `--loss-grace-ms`, `--loss-tolerance-pct` and `--severe-loss-pct`. Prefix a field with `--forward-` or `--return-` for a directional override, for example `--return-loss-grace-ms`. Directional CLI values take precedence over common CLI values, then per-direction plan values and defaults. Supply these fields for active directions in UDP mode only.
+
+A return-only saved plan can include:
+
+```json
+{
+  "return": {
+    "start_bps": "20M", "ceiling_bps": "20M",
+    "loss_grace_ms": 5000, "loss_tolerance_pct": 0.1, "severe_loss_pct": 10
+  }
+}
+```
+
+Inspect the loss count and `reason` in each measurement row. `loss_grace_active` marks intervals assessed within the configured grace. Check `reason` for the resulting hold or any higher-priority decision. A tolerated window reports `tolerated_rate_bps`, and `last_tolerated_bps` retains the last qualified tolerated offer. `last_clean_bps` records the most recent strictly clean offer. Historical verified or tolerated rates can remain visible after impairment. Use the current window's evidence and `edge_bps` to interpret the current estimate. Loss during grace and tolerated loss continue to contribute to normal phase and whole-session reports. Feedback hold/suspension and the admitted ceiling still apply.
+
 ## Records and verification
 
 For TCP and combined runs, `tcp-final.jsonl` holds one close outcome per admitted session where the recorder could persist it. Each flow reports sender-written and receiver-confirmed record counts, and the window and sequence of its last confirmed record. Ordered TCP delivery lets the offline reader credit all records in earlier recorded windows and the confirmed prefix of the last one. A replacement session starts its own accounting. The standalone field CSV includes both the original cutoff measurements and the final count for each recorded sender window.
@@ -239,6 +264,9 @@ A report reads an existing run directory and prints JSON, including recorded cov
 | `--forward-start BPS`, `--return-start BPS` | Initial offer for that direction and restart rate after a fresh session or readiness restart. Positive and no greater than the corresponding maximum. Each defaults to that maximum. An explicit start overrides the plan's start. |
 | `--duration SECONDS` | Positive wall-clock seconds up to 1 billion, fractional values accepted. Includes authentication, measurement and retries across sessions. Omit to run until an operator stop. |
 | `--window-ms MS` | Base native measurement interval, 250–10000 ms, defaulting to the common plan window when supplied or 5000 otherwise. Per-direction packet budgets may impose a smaller maximum. Some UDP windows extend to qualify low rates or a new offer, and the final window may shorten to meet the deadline. |
+| `--loss-grace-ms`, `--forward-loss-grace-ms`, `--return-loss-grace-ms` | Pure UDP startup and rate-increase grace, in milliseconds. Range 0–60000, default 0. |
+| `--loss-tolerance-pct`, `--forward-loss-tolerance-pct`, `--return-loss-tolerance-pct` | Tolerated steady loss percentage, default 0. Must be lower than the severe threshold. |
+| `--severe-loss-pct`, `--forward-severe-loss-pct`, `--return-severe-loss-pct` | Severe loss percentage, default 10. The optional policy backs off at or above this loss, up to 100%. [UDP loss policy](#udp-loss-policy) |
 | `--udp-size BYTES` | UDP record size including its measurement header, 128–9000 bytes, default 1000. Choose a size the path MTU supports. The window budget uses the smaller of this value and 1000, including TCP mode. |
 | `--timing-every N` | Default 32. Request a UDP timing reply once per N data records. Zero disables these replies. Applies to UDP and combined mode. Timing replies use the directional budget. |
 | `--flow-limit N` | Maximum prepared TCP connections for a session and default allowed active count per direction, 1–16, default 4. Per-direction plan settings can override it. The engine provisions the largest active direction's limit. |
@@ -338,6 +366,8 @@ After startup, type one command per line. Edits are processed between measuremen
 | `limit forward 150000` | Change the operating ceiling within the reservation. |
 | `reserve forward 300000` | Request a change to the reservation on a compatible gateway. The gateway checks both pools atomically. Rejection retains the previous limits. A confirmed reduction clamps the operating ceiling. A confirmed increase gives headroom for a later limit or rate edit. |
 | `set forward probe_ms 8000` | Change a directional plan field. Available fields cover starting rate, ramp/probe steps and timing, feedback and observation windows, clean and loss gates, persistent loss, delay policy, minimum rate/action and reporting target. Use the JSON field names in the plan reference. |
+| `set return loss_grace_ms 5000` | Configure the UDP grace interval for subsequent assessments. Editing the policy keeps the current offer. The edit alone cannot begin a new grace period. |
+| `set return loss_tolerance_pct 0.1` or `set return severe_loss_pct 10` | Update a UDP percentage between windows. Each edit must satisfy the tolerance and severe threshold bounds. Use `save` to retain the resulting plan. |
 | `flows forward auto` | Re-enable automatic TCP flow scaling within the prepared limit. |
 | `save new-plan.json` | Save the current directional settings for a future `--plan` run. Requires a new path. |
 | `remaining 120` or `remaining open` | Set a new wall-clock deadline from acceptance or switch to open-ended operation. |

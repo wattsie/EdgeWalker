@@ -98,6 +98,8 @@ small{color:#49555f}.offer{color:#627380}.delivery{color:#1268a1}.edge{color:#16
         parts.append(
             f'<h2>{name.capitalize()}</h2><p><b class="offer">Offered</b> · <b class="delivery">Delivered</b> · <b class="edge">Estimated edge</b> (kbps)</p>'
         )
+        if d["last_tolerated_bps"] is not None:
+            parts.append(f"<p>Last rate qualified with observed loss inside tolerance: {d['last_tolerated_bps']:,} bps.</p>")
         parts.append(chart(data, events))
         parts.append(
             "<table><thead><tr><th>Windows</th><th>Received bytes</th><th>UDP lost / sent</th><th>UDP loss</th></tr></thead><tbody>"

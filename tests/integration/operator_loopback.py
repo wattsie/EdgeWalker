@@ -74,6 +74,55 @@ class OperatorLoopback(unittest.TestCase):
                 self.fail("no measured window")
             time.sleep(0.05)
 
+    def test_udp_menu_policy_changes_only_future_windows_in_selected_direction(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        out = self.work / "udp-policy"
+        proc = subprocess.Popen([
+            CLI, "--menu", "--connect", self.addr, "--mode", "udp", "--duration", "12",
+            "--window-ms", "500", "--forward-max", "200k", "--return-max", "200k",
+            "--loss-tolerance-pct", ".5", "--forward-loss-tolerance-pct", ".75",
+            "--severe-loss-pct", "8", "--output", out,
+        ], env=self.env, stdin=slave, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            os.write(master, b"y\n")
+            self.wait_rows(out.name)
+            os.write(master, b"set forward loss_tolerance_pct 2.5\n")
+            deadline = time.monotonic() + 6
+            while True:
+                path = out / "series-fl.csv"
+                if path.exists():
+                    with path.open() as handle:
+                        if any(row.get("loss_tolerance_pct") == "2.5" for row in csv.DictReader(handle)):
+                            break
+                if time.monotonic() > deadline or proc.poll() is not None:
+                    self.fail("updated loss policy did not appear in a measured window")
+                time.sleep(.03)
+            os.write(master, b"stop\n")
+            _, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 130, err)
+            with (out / "series-fl.csv").open() as handle:
+                forward = list(csv.DictReader(handle))
+            with (out / "series-rl.csv").open() as handle:
+                reverse = list(csv.DictReader(handle))
+            with (out / "events.csv").open() as handle:
+                edit, = [row for row in csv.DictReader(handle) if row["event"] == "operator_set_loss_tolerance_pct"]
+            self.assertEqual(edit["direction"], "forward")
+            self.assertEqual(float(forward[0]["loss_tolerance_pct"]), .75)
+            for row in forward:
+                expected = 2.5 if int(row["start_ms"]) >= int(edit["at_ms"]) else .75
+                self.assertEqual(float(row["loss_tolerance_pct"]), expected)
+            self.assertEqual({float(row["loss_tolerance_pct"]) for row in reverse}, {.5})
+            self.assertTrue(all(int(row["udp_sent"]) > 0 for row in forward + reverse))
+            manifest = json.loads((out / "session.json").read_text())
+            self.assertEqual(manifest["sessions"], 1)
+            self.assertTrue(manifest["stop_acknowledged"])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
     def test_menu_live_edits_and_authenticated_resize(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)

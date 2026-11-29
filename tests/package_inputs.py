@@ -77,6 +77,10 @@ with tempfile.TemporaryDirectory() as tmp:
     noaddr='127.0.0.1:0'
     basic=['--connect',noaddr,'--mode','udp','--forward-max','400000']
     launch=basic+['--output',work/'invalid','--duration','1']
+    for field in ('loss-grace-ms', 'loss-tolerance-pct', 'severe-loss-pct'):
+        for prefix in ('', 'forward-', 'return-'):
+            flag = '--' + prefix + field
+            reject('launcher', 'run', flag, launch + [flag, 'nan'], case='invalid UDP policy number')
     server=['--listen',noaddr,'--capacity','400000']
     for pr,cmd,common,values in [
         ('launcher','run',launch,['--connect','--mode','--duration','--window-ms','--udp-size','--overload-ms','--timing-every','--tcp-send-buffer','--flow-limit','--flows','--drain-min-ms','--drain-max-ms','--drain-rtt-multiplier','--drain-jitter-ms','--telemetry-interval','--forward-max','--return-max','--forward-start','--return-start']),
@@ -140,7 +144,13 @@ with tempfile.TemporaryDirectory() as tmp:
         plan=work/(text+' plan.json')
         plan.write_text(json.dumps({'forward':{'start_bps':320000,'ceiling_bps':320000}}))
         session=work/(text+' results')
-        measured=call('launcher','run',['--connect',addr,'--mode','udp','--config',cfg,'--key',key,'--plan',plan,'--output',session,'--window-ms','500','--duration','2'])
+        measured=call('launcher','run',['--connect',addr,'--mode','udp','--config',cfg,'--key',key,'--plan',plan,'--forward-loss-grace-ms','500','--loss-tolerance-pct','0.1','--severe-loss-pct','10','--output',session,'--window-ms','500','--duration','2'])
+        recorded_policy = json.loads((session/'session.json').read_text())['settings']['forward']
+        policy_ok = (recorded_policy.get('loss_grace_ms'), recorded_policy.get('loss_tolerance_pct'),
+                     recorded_policy.get('severe_loss_pct')) == (500, 0.1, 10)
+        record('launcher', 'run', 'UDP loss policy', 'global and directional flags',
+               'Measures packets and records effective settings', dict(exit=measured.returncode),
+               measured.returncode == 0 and policy_ok)
         saved=[p for p in session.iterdir() if p.is_file()]
         got=call('launcher','report',[session])
         d=json.loads(got.stdout)

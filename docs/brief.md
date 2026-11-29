@@ -29,6 +29,8 @@ Flag persistent loss when fresh receiver measurements show that loss has failed 
 
 For sequenced UDP measurements, begin the clean-rate window at the first sequence assigned to measurement after settling. The sender communicates this boundary so a missing first packet still counts. Declare a rate clean only when all expected packets are received in order within each stream and both a configurable observation time and a minimum packet count have been reached. Missing or stale feedback leaves the current rate unverified. Five seconds is the initial minimum observation time to evaluate in replay and emulation. If that time elapses before the minimum packet count is reached, continue observing at the current rate and defer upward probes. Sustained loss may still trigger early backoff, and feedback timeouts still apply.
 
+For UDP-only grant-limited paths, operators may opt into a bounded grace period at startup and after a sending-rate increase, and a per-direction loss tolerance after grace. Hold the offer during grace, continue counting loss, and back off on severe loss. Qualify a rate within tolerance only with complete, fresh receiver evidence over the configured time and packet count. Record tolerated rates separately from verified clean rates and retain the strict in-order loss rule in all reports. Grace and tolerance both default to zero. Feedback timeouts, admission limits and stop behavior continue to apply.
+
 ## Packet loss by phase
 
 Operators and scripts can configure the starting rate, ramp and probe step sizes, probe interval, settling period, measurement window and minimum packet count per direction. Record the effective settings with each session.

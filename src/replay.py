@@ -3,6 +3,7 @@
 from rates import normalize_rates
 import argparse
 import json
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -10,6 +11,21 @@ def integer(value, name, minimum=0):
     if type(value) is not int or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
     return value
+
+
+LOSS_POLICY_DEFAULTS = {"loss_grace_ms": 0, "loss_tolerance_pct": 0, "severe_loss_pct": 10}
+
+
+def validate_loss_policy(cfg):
+    grace = integer(cfg.get("loss_grace_ms", 0), "loss_grace_ms")
+    if grace > 60000:
+        raise ValueError("loss_grace_ms must be in 0..60000")
+    tolerance = cfg.get("loss_tolerance_pct", 0)
+    severe = cfg.get("severe_loss_pct", 10)
+    if not all(type(p) in (int, float) and 0 <= p <= 100 for p in (tolerance, severe)):
+        raise ValueError("loss percentages must be finite numbers in 0..100")
+    if not tolerance < severe:
+        raise ValueError("loss_tolerance_pct must be below severe_loss_pct")
 
 
 class Direction:
@@ -34,6 +50,9 @@ class Direction:
         self.revalidation_delay=None
         self.recovering_delay = False
         self.settings = settings
+        self.policy_offer = self.grace_start = None
+        self.last_tolerated = self.tolerated_delay = None
+        self.load_loss_policy()
         self.rate = settings["start_bps"]
         self.state = "ramp"
         self.last_feedback = self.epoch = 0
@@ -44,6 +63,30 @@ class Direction:
         self.reset_plateau()
         self.reset_window()
 
+    def load_loss_policy(self):
+        validate_loss_policy(self.settings)
+        policy = {key: self.settings.get(key, default) for key, default in LOSS_POLICY_DEFAULTS.items()}
+        self.loss_policy_enabled = policy != LOSS_POLICY_DEFAULTS
+        self.grace_ms = policy["loss_grace_ms"]
+        self.tolerance = Decimal(str(policy["loss_tolerance_pct"]))
+        self.severe = Decimal(str(policy["severe_loss_pct"]))
+
+    def observe_offer(self, start, end):
+        # Base grace on actual data intervals. Setup, proposed or deferred probes,
+        # and feedback arrival time do not establish a rate transition.
+        if self.policy_offer != self.rate:
+            increase = self.policy_offer is None or self.rate > self.policy_offer
+            self.grace_start = start if increase else None
+            self.policy_offer = self.rate
+        return (self.grace_start is not None and self.grace_start <= start
+                and end <= self.grace_start + self.grace_ms)
+
+    def severe_loss(self, lost, sent):
+        return bool(lost and sent and 100 * lost >= self.severe * sent)
+
+    def tolerated_loss(self, lost, sent):
+        return bool(lost and sent and 100 * lost <= self.tolerance * sent)
+
     def reset_plateau(self):
         self.best_offer = self.best_delivery = None
         self.previous_offer = self.previous_delay = None
@@ -51,6 +94,7 @@ class Direction:
         self.plateau_found = False
 
     def reset_window(self):
+        self.window_grace = None
         self.duration = self.sent = self.loss = 0
         self.window_start = self.window_end = None
         self.window_bytes = 0
@@ -76,6 +120,7 @@ class Direction:
         self.epoch = now
         if self.state == "hold":
             self.state, self.rate = "suspended", 0
+            self.policy_offer = self.grace_start = None
             return "feedback_suspend"
         self.state = "hold"
         return "feedback_hold"
@@ -152,6 +197,8 @@ class Direction:
             return None
         if growth is None or delay is None:
             return "timing_unverified"
+        reference_offer = self.last_clean if self.last_clean is not None else self.last_tolerated
+        reference_delay = self.clean_delay if self.last_clean is not None else self.tolerated_delay
         threshold = self.delay_policy["growth_us"]
         rising = growth >= threshold
         if self.recovering_delay:
@@ -160,7 +207,7 @@ class Direction:
                       and abs(delay-self.revalidation_delay)<threshold
                       and delivery>=reference-max(self.delay_policy["min_gain_bps"], reference//20))
             self.revalidation_delay = delay
-            if (rising and delay >= self.clean_delay + threshold
+            if (rising and delay >= reference_delay + threshold
                     and delivery + self.delay_policy["min_gain_bps"] < self.rate):
                 self.recovering_delay = False
                 self.before_delay_hold = "revalidate"
@@ -168,7 +215,7 @@ class Direction:
                 self.hold_delivery = delivery
                 self.hold_duration = 0
                 return "rising_delay_hold"
-            if rising or (delay>self.clean_delay+threshold and not steady):
+            if rising or (delay>reference_delay+threshold and not steady):
                 return "delay_revalidating"
             self.recovering_delay = False
         if self.state == "delay_hold":
@@ -179,8 +226,8 @@ class Direction:
                 return "delay_observing"
             if rising:
                 if delivery - self.hold_delivery < self.delay_policy["min_gain_bps"]:
-                    if self.last_clean < self.rate:
-                        self.rate=self.last_clean
+                    if reference_offer < self.rate:
+                        self.rate=reference_offer
                     else:
                         lower=[r for r in self.clean_history if r<self.rate and r<=delivery+self.delay_policy["min_gain_bps"]]
                         self.rate=max(lower,default=max(1,self.rate//2))
@@ -195,7 +242,7 @@ class Direction:
                 self.hold_duration = 0
                 return "delay_rising_with_gain"
             self.state = self.before_delay_hold
-        elif rising and self.last_clean is not None and self.clean_delay is not None and (self.rate > self.last_clean or delivery+self.delay_policy["min_gain_bps"]<self.rate):
+        elif rising and reference_offer is not None and reference_delay is not None and (self.rate > reference_offer or delivery+self.delay_policy["min_gain_bps"]<self.rate):
             self.before_delay_hold = self.state
             self.state = "delay_hold"
             self.hold_delivery = delivery
@@ -228,6 +275,11 @@ class Direction:
                 or now-end >= self.settings["hold_ms"] or offered != self.rate):
             return "ignored_feedback"
 
+        grace = self.observe_offer(start, end) if self.loss_policy_enabled else False
+        boundary = (self.loss_policy_enabled and self.grace_start is not None
+                    and start < self.grace_start + self.grace_ms < end)
+        if self.loss_policy_enabled:
+            evidence["loss_grace_active"] = grace
         first = event["first"]
         if start != self.last_feedback or (self.last_seq is not None and first != self.last_seq + 1):
             self.reset_plateau()
@@ -236,6 +288,9 @@ class Direction:
         if ((start != self.window_end and not adjacent_reports) or
                 (self.last_seq is not None and first != self.last_seq+1)):
             self.reset_window()
+        if self.window_grace != grace or boundary:
+            self.reset_window()
+        self.window_grace = grace
         counts = self.record_sequences(event)
         elapsed = end - start
         received = integer(event["received_bytes"], "received_bytes")
@@ -267,8 +322,19 @@ class Direction:
         if self.loss:
             self.edge = None
         qualified = self.duration >= self.settings["window_ms"] and self.sent >= self.settings["min_packets"]
-        if not qualified and self.loss < self.settings["early_loss_count"]:
-            return "observing"
+        severe = self.loss_policy_enabled and self.severe_loss(counts["lost"], counts["sent"])
+        tolerate = self.loss_policy_enabled and self.tolerated_loss(self.loss, self.sent)
+        pending = event.get("pending_tail", False)
+        if type(pending) is not bool:
+            raise ValueError("pending_tail must be boolean")
+        incomplete = self.loss_policy_enabled and pending
+        if grace:
+            self.edge = None
+            if not (qualified or severe or incomplete):
+                return "loss_grace_hold"
+        if not (qualified or severe or boundary or incomplete):
+            if tolerate or self.loss < self.settings["early_loss_count"]:
+                return "observing"
 
         evidence.update(window_loss=self.loss, window_sent=self.sent, window_interval_ms=[self.window_start, end])
         delivery = self.window_bytes * 8000 // self.duration
@@ -279,9 +345,41 @@ class Direction:
             evidence["window_delivered_bps"] = delivery
         self.reset_window()
         self.epoch = now
-        if evidence["window_loss"]:
+        if severe:
             self.loss_backoff()
-            return "loss_backoff"
+            return "severe_loss_backoff"
+        if evidence["window_loss"] and not (grace or tolerate):
+            if qualified or evidence["window_loss"] >= self.settings["early_loss_count"]:
+                self.loss_backoff()
+                return "loss_backoff"
+
+        # A lossy or incomplete cohort cannot set a verified delay baseline.
+        # Delay holds/backoffs still apply to time-qualified fresh observations.
+        if grace or boundary or incomplete or tolerate:
+            self.edge = None
+            self.checking_offer = None
+            self.successful_probes = 0
+            self.reset_plateau()
+            if qualified:
+                previous_clean_delay = self.clean_delay
+                reason = self.delay_decision(duration, delivery, delay, growth, evidence)
+                if reason and reason != "timing_unverified":
+                    return reason
+                self.clean_delay = previous_clean_delay
+            else:
+                reason = None
+            if incomplete:
+                return "trailing_delivery_unverified"
+            if grace:
+                return "loss_grace_hold"
+            if boundary:
+                return "loss_grace_boundary"
+            if reason:
+                return reason
+            self.last_tolerated = self.rate
+            self.tolerated_delay = delay
+            evidence["tolerated_rate_bps"] = self.rate
+            return self.advance(now, delivery, tolerated=True)
 
         reason = self.delay_decision(duration, delivery, delay, growth, evidence)
         if reason:
@@ -328,23 +426,27 @@ class Direction:
         reason = self.plateau_decision(now, delivery, flat_delay, evidence)
         if reason:
             return reason
+        return self.advance(now, delivery, tolerated=False)
+
+    def advance(self, now, delivery, tolerated):
+        label = "tolerated" if tolerated else "clean"
         if self.rate == self.settings["ceiling_bps"]:
             self.state = "cruise"
-            return "clean_at_ceiling"
+            return label + "_at_ceiling"
         if self.state == "ramp":
             step = self.settings["ramp_step_bps"]
             if self.delay_policy and self.clean_history and delivery + self.delay_policy["min_gain_bps"] < self.rate:
                 step = min(step, self.settings["probe_step_bps"])
             self.rate = min(self.settings["ceiling_bps"], self.rate+step)
-            return "clean_ramp"
+            return label + "_ramp"
         if self.state == "cruise" and now >= self.probe_due:
             self.rate = min(self.settings["ceiling_bps"], self.rate+self.settings["probe_step_bps"])
             self.state = "probe"
-            return "upward_probe"
+            return "tolerated_probe" if tolerated else "upward_probe"
         if self.state != "cruise":
             self.probe_due = now + self.settings["probe_ms"]
         self.state = "cruise"
-        return "clean_hold"
+        return label + "_hold"
 
 
 def replay(trace):
@@ -366,9 +468,12 @@ def replay(trace):
 
     def emit(name, now, reason, evidence=None):
         c = controllers[name]
-        rows.append(dict(at_ms=now, direction=name, state=c.state, reason=reason,
-                         offered_bps=c.rate, last_clean_bps=c.last_clean, edge_bps=c.edge,
-                         **(evidence or {})))
+        row = dict(at_ms=now, direction=name, state=c.state, reason=reason,
+                   offered_bps=c.rate, last_clean_bps=c.last_clean, edge_bps=c.edge)
+        if c.loss_policy_enabled:
+            row.update(last_tolerated_bps=c.last_tolerated, tolerated_rate_bps=None)
+        row.update(evidence or {})
+        rows.append(row)
 
     for name in controllers:
         emit(name, 0, "start")

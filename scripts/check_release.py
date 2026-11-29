@@ -26,7 +26,8 @@ def verify(directory):
             raise ValueError(f"incorrect checksum or filename in {checksum.name}")
         files = ["README.md", "docs/validation-tests.md", "docs/linux-server-service.md"]
         files.extend(("validation/README.md", "validation/field.sh", "validation/review.py",
-                      "src/tcp_receipts.py", "src/setup_diagnostics.py"))
+                      "src/tcp_receipts.py", "src/setup_diagnostics.py", "examples/udp20-return-loss.json",
+                      "src/replay.py", "src/live_menu.py", "src/operator_cli.py", "docs/operator.md"))
         if target.startswith("linux-"):
             files.extend(SERVICE_FILES)
         with tarfile.open(archive) as package:

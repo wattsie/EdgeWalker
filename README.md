@@ -27,15 +27,17 @@ Use `./edgewalker --version` to check the source version and `./edgewalker help`
 
 Press Enter after each command. Try `flows forward 2` to measure two TCP connections sharing the offer. Type `status` to inspect the offer and ceilings. Each completed window displays the measured delivery. The [operator guide](docs/operator.md#interactive-operation) describes live edits. For scripted runs, omit `--menu` and specify client options directly, or use the existing `run` command.
 
+For a UDP link that drops packets briefly after an increase, RC9 can hold the offer during a configured grace period. You can also set a small steady-state loss tolerance. EdgeWalker records every observed gap and reports a tolerated rate separately from its verified clean rate. Strict loss control remains the default. The [UDP field procedure](docs/validation-tests.md#udp-return-test-with-startup-grace) includes command-line and menu examples for a 20 Mbps return test.
+
 For a live satellite trial using the interactive prerelease, take the [offline validation tests](docs/validation-tests.md) to both sites. The guide covers the gateway, client, optional calibration and cleanup.
 
 ## Install
 
 Install Python 3.11 or later for the launcher, or use the bundled interpreter in the glibc 2.17 x86-64 package. The launcher uses the standard library. Keep the extracted directory together so it can find the native engine and Python modules.
 
-Current testing release: [EdgeWalker 0.2.2 RC8](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.2-rc.8). The [stable 0.2.0 release](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.0) is also available.
+Current testing release: [EdgeWalker 0.2.2 RC9](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.2-rc.9). The [stable 0.2.0 release](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.0) is also available.
 
-**Install a release archive** from the [releases page](https://github.com/wattsie/EdgeWalker/releases). Download the archive and its matching `.sha256` to a new directory. Choose `darwin-arm64` for Apple silicon, `linux-aarch64` for ARM64 Linux, or `linux-x86_64` for Intel and AMD 64-bit Linux. For the interactive client, the [four-platform prerelease](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.2-rc.8) includes all three Linux packages with systemd setup, plus Apple silicon. The following generic example installs stable 0.2.0. For the interactive menu on Intel or AMD Linux, use the field installation below. From the download directory:
+**Install a release archive** from the [releases page](https://github.com/wattsie/EdgeWalker/releases). Download the archive and its matching `.sha256` to a new directory. Choose `darwin-arm64` for Apple silicon, `linux-aarch64` for ARM64 Linux, or `linux-x86_64` for Intel and AMD 64-bit Linux. For the interactive client, the [four-platform prerelease](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.2-rc.9) includes all three Linux packages with systemd setup, plus Apple silicon. The following generic example installs stable 0.2.0. For the interactive menu on Intel or AMD Linux, use the field installation below. From the download directory:
 
 ```sh
 archive="edgewalker-0.2.0-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m).tar.gz"
@@ -57,7 +59,7 @@ python3 --version
 
 ### Intel and AMD Linux field installation
 
-**Older server or automatic startup:** For a server with glibc 2.17 through 2.33, use the [compatibility prerelease](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.2-rc.8). The archive name ends in `linux-x86_64-glibc2.17.tar.gz`. Follow the bundled [Linux server setup](docs/linux-server-service.md) for verification, key provisioning, and systemd startup. The native server runs without Python. The compatibility archive includes CPython 3.11 for client commands.
+**Older server or automatic startup:** For a server with glibc 2.17 through 2.33, use the [compatibility prerelease](https://github.com/wattsie/EdgeWalker/releases/tag/v0.2.2-rc.9). The archive name ends in `linux-x86_64-glibc2.17.tar.gz`. Follow the bundled [Linux server setup](docs/linux-server-service.md) for verification, key provisioning, and systemd startup. The native server runs without Python. The compatibility archive includes CPython 3.11 for client commands.
 
 Use the same Linux x86-64 package on AMD Ryzen and Intel Core or Xeon machines. Run these checks **on each host**, including the gateway:
 
@@ -72,8 +74,8 @@ For the standard package and Python launcher below, proceed if the results are `
 For the interactive field test, download the archive and matching checksum into a new directory on an internet-connected machine. Verify the archive on the connected machine before transferring it. For verification on the offline host as well, keep the checksum alongside it. The archive contains the field guide.
 
 ```sh
-release=https://github.com/wattsie/EdgeWalker/releases/download/v0.2.2-rc.8
-archive=edgewalker-0.2.2-rc.8-linux-x86_64.tar.gz
+release=https://github.com/wattsie/EdgeWalker/releases/download/v0.2.2-rc.9
+archive=edgewalker-0.2.2-rc.9-linux-x86_64.tar.gz
 curl -fLO "$release/$archive" &&
   curl -fLO "$release/$archive.sha256" &&
   sha256sum -c "$archive.sha256"
@@ -82,7 +84,7 @@ curl -fLO "$release/$archive" &&
 **Single-file handoff.** If you already verified the checksum on the connected machine and transferred only the archive using a trusted copy method, run this on the field host:
 
 ```sh
-archive=edgewalker-0.2.2-rc.8-linux-x86_64.tar.gz
+archive=edgewalker-0.2.2-rc.9-linux-x86_64.tar.gz
 tar -xzf "$archive" && cd "${archive%.tar.gz}" &&
   ./bin/edgewalker-native --version && ./edgewalker --menu --help
 ```
@@ -90,7 +92,7 @@ tar -xzf "$archive" && cd "${archive%.tar.gz}" &&
 **With the checksum onsite**, use this alternative from the download directory:
 
 ```sh
-archive=edgewalker-0.2.2-rc.8-linux-x86_64.tar.gz
+archive=edgewalker-0.2.2-rc.9-linux-x86_64.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   cd "${archive%.tar.gz}" &&
@@ -98,7 +100,7 @@ sha256sum -c "$archive.sha256" &&
   ./edgewalker --menu --help
 ```
 
-Expect the archive checksum to report `OK`, native version `0.2.2-rc.8`, and the menu help text. If any check fails, stop before starting traffic. From the extracted directory, open `docs/validation-tests.md` for the field procedure. Each RC8 archive includes the [field validation kit](validation/README.md). Use the same RC8 build at both sites to collect final TCP receiver receipts.
+Expect the archive checksum to report `OK`, native version `0.2.2-rc.9`, and the menu help text. If any check fails, stop before starting traffic. From the extracted directory, open `docs/validation-tests.md` for the field procedure. Each RC9 archive includes the [field validation kit](validation/README.md). Use the same RC9 build at both sites to collect final TCP receiver receipts.
 
 **Build from source** on a Linux or macOS host with Git, make, a C linker, Python 3.11+ and a current stable Rust toolchain with Cargo. On macOS the Command Line Tools provide make and the linker. On Debian-family Linux the `build-essential` package provides them. From a shell with Git installed:
 
@@ -159,7 +161,7 @@ Run these commands from the project root. Building uses the Rust/Cargo toolchain
 
 ## Offline controller replay
 
-The shipped replay reproduces rate decisions, reasons and state transitions from timestamped synthetic UDP receiver reports. The fixtures include reordering, stale feedback and a lossless plateau.
+The shipped replay reproduces rate decisions, reasons and state transitions from timestamped UDP receiver reports. It accepts synthetic arrivals and measured per-window sequence counts. The fixtures include reordering, stale feedback and a lossless plateau.
 
 ### Run the offline replay
 
@@ -177,6 +179,14 @@ The [sample trace](examples/udp-replay.json) supplies provisional settings for o
 To write a trace, configure each active direction and list its events in arrival order on one monotonic millisecond clock. A feedback event describes a closed, post-settling interval for the stated offer. Supply the sender’s inclusive first and last sequence numbers, the receiver’s arrival order and its raw received byte count. Continue sequence numbering across rate changes and restarts. Adjacent intervals can qualify together when their sender ranges are contiguous. Output pairs the measured offer and receiver throughput with the new offer and decision reason. A null edge means the estimate needs fresh verification.
 
 A `tick` advances time without feedback. Timeouts fire at their deadlines, before input at the same timestamp. A `ready` event models confirmation from an already authenticated receiver in the same active session. The trace ends after its last event. The sample uses a five-second clean window, three packets, early backoff at three losses in a window and zero settling time. These small counts make decisions inspectable. This fixture exercises loss-only control. The native integration suite exercises transport and session lifecycle.
+
+### Replay the 20 Mbps UDP field example
+
+```sh
+./edgewalker replay examples/udp20-return-loss.json
+```
+
+An independent continuous sender held a 20 Mbps return offer for twelve five-second intervals. The first interval lost 788 of 12,497 datagrams. Two later intervals each lost one. In the [sanitized trace](examples/udp20-return-loss.json), the optional policy keeps the first offer during a five-second grace and accepts those two later intervals under a 0.1% tolerance. They still count toward measured loss. Under the default policy the first report requests 10 Mbps. The recording contains no measurement at that lower offer. This replay checks decisions on recorded counts. A new live test is needed to measure how the path responds to EdgeWalker.
 
 ### Replay a fixed lossless limit
 

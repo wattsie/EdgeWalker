@@ -1,0 +1,39 @@
+{
+  "session": "udp20-return-field",
+  "metadata": {
+    "source": "Independent continuous 20 Mbps return UDP field measurement, 29 November 2026. Twelve five-second sender windows; 1000-byte UDP payloads.",
+    "timing": "Synthetic replay clock presents each matched report at the end of its sender window. Live feedback transit time and controller-driven rate changes were not measured in this trace.",
+    "counts": "Inclusive sender boundaries are cumulative packet counts. received_bytes uses the receiver's in-order count; all reordered and pending counts were zero. Duplicate counts were not recorded; replay input uses zero for this field only."
+  },
+  "directions": {
+    "return": {
+      "start_bps": 20000000,
+      "ceiling_bps": 20000000,
+      "ramp_step_bps": 2000000,
+      "probe_step_bps": 500000,
+      "window_ms": 5000,
+      "min_packets": 3000,
+      "early_loss_count": 3,
+      "probe_ms": 5000,
+      "hold_ms": 8000,
+      "suspend_ms": 15000,
+      "loss_grace_ms": 5000,
+      "loss_tolerance_pct": 0.1,
+      "severe_loss_pct": 10
+    }
+  },
+  "events": [
+    {"at_ms": 5000, "type": "feedback", "direction": "return", "start_ms": 0, "end_ms": 5000, "offered_bps": 20000000, "first": 1, "last": 12497, "received_bytes": 11709000, "sequence_counts": {"lost": 788, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 10000, "type": "feedback", "direction": "return", "start_ms": 5000, "end_ms": 10000, "offered_bps": 20000000, "first": 12498, "last": 24997, "received_bytes": 12500000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 15000, "type": "feedback", "direction": "return", "start_ms": 10000, "end_ms": 15000, "offered_bps": 20000000, "first": 24998, "last": 37492, "received_bytes": 12495000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 20000, "type": "feedback", "direction": "return", "start_ms": 15000, "end_ms": 20000, "offered_bps": 20000000, "first": 37493, "last": 49988, "received_bytes": 12495000, "sequence_counts": {"lost": 1, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 25000, "type": "feedback", "direction": "return", "start_ms": 20000, "end_ms": 25000, "offered_bps": 20000000, "first": 49989, "last": 62487, "received_bytes": 12499000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 30000, "type": "feedback", "direction": "return", "start_ms": 25000, "end_ms": 30000, "offered_bps": 20000000, "first": 62488, "last": 74978, "received_bytes": 12491000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 35000, "type": "feedback", "direction": "return", "start_ms": 30000, "end_ms": 35000, "offered_bps": 20000000, "first": 74979, "last": 87474, "received_bytes": 12496000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 40000, "type": "feedback", "direction": "return", "start_ms": 35000, "end_ms": 40000, "offered_bps": 20000000, "first": 87475, "last": 99973, "received_bytes": 12499000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 45000, "type": "feedback", "direction": "return", "start_ms": 40000, "end_ms": 45000, "offered_bps": 20000000, "first": 99974, "last": 112473, "received_bytes": 12499000, "sequence_counts": {"lost": 1, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 50000, "type": "feedback", "direction": "return", "start_ms": 45000, "end_ms": 50000, "offered_bps": 20000000, "first": 112474, "last": 124972, "received_bytes": 12499000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 55000, "type": "feedback", "direction": "return", "start_ms": 50000, "end_ms": 55000, "offered_bps": 20000000, "first": 124973, "last": 137472, "received_bytes": 12500000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}},
+    {"at_ms": 60000, "type": "feedback", "direction": "return", "start_ms": 55000, "end_ms": 60000, "offered_bps": 20000000, "first": 137473, "last": 149970, "received_bytes": 12498000, "sequence_counts": {"lost": 0, "reordered": 0, "duplicates": 0}}
+  ]
+}
